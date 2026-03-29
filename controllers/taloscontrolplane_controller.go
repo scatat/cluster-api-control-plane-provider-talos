@@ -485,13 +485,68 @@ func (r *TalosControlPlaneReconciler) bootstrapCluster(ctx context.Context, tcp 
 
 	sort.Strings(addresses)
 
-	if err := c.Bootstrap(talosclient.WithNodes(ctx, addresses[0]), &machineapi.BootstrapRequest{}); err != nil {
+	bootstrapNode := addresses[0]
+
+	if err := c.Bootstrap(talosclient.WithNodes(ctx, bootstrapNode), &machineapi.BootstrapRequest{}); err != nil {
 		if status.Code(err) != codes.AlreadyExists {
 			return err
 		}
 	}
 
+	// Wait for etcd to actually start running after bootstrap.
+	// The bootstrap command only initiates the process; we need to verify
+	// etcd transitions to Running state before marking bootstrap complete.
+	if err := r.waitForEtcdRunning(ctx, c, bootstrapNode); err != nil {
+		return fmt.Errorf("etcd failed to start after bootstrap: %w", err)
+	}
+
 	return nil
+}
+
+// waitForEtcdRunning polls the etcd service status until it reaches Running state.
+// This ensures bootstrap actually completed successfully before marking MachinesBootstrapped.
+func (r *TalosControlPlaneReconciler) waitForEtcdRunning(ctx context.Context, c *talosclient.Client, node string) error {
+	const (
+		pollInterval = 5 * time.Second
+		timeout      = 2 * time.Minute
+	)
+
+	deadline := time.Now().Add(timeout)
+
+	for time.Now().Before(deadline) {
+		pollCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+
+		svcs, err := c.ServiceInfo(talosclient.WithNodes(pollCtx, node), "etcd")
+		cancel()
+
+		if err != nil {
+			r.Log.Info("waiting for etcd service info", "node", node, "error", err)
+			time.Sleep(pollInterval)
+
+			continue
+		}
+
+		for _, svc := range svcs {
+			if len(svc.Service.Events.Events) == 0 {
+				r.Log.Info("etcd has no events yet, waiting", "node", node)
+
+				break
+			}
+
+			lastEvent := svc.Service.Events.Events[len(svc.Service.Events.Events)-1]
+			if lastEvent.State == "Running" {
+				r.Log.Info("etcd is running after bootstrap", "node", node)
+
+				return nil
+			}
+
+			r.Log.Info("etcd not yet running", "node", node, "state", lastEvent.State, "msg", lastEvent.Msg)
+		}
+
+		time.Sleep(pollInterval)
+	}
+
+	return fmt.Errorf("timed out waiting for etcd to reach Running state on node %s", node)
 }
 
 func (r *TalosControlPlaneReconciler) generateTalosConfig(ctx context.Context, tcp *controlplanev1.TalosControlPlane, spec *cabptv1.TalosConfigSpec) (*corev1.ObjectReference, error) {
